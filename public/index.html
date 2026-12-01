@@ -3717,6 +3717,23 @@
                                     <span data-i18n="Allow fallback providers">Allow fallback providers</span>
                                 </label>
                             </div>
+                            <div>
+                                <h4>
+                                    <span data-i18n="Service Tier">Service Tier</span>
+                                    <a href="https://openrouter.ai/docs/guides/features/service-tiers" target="_blank" rel="noopener noreferrer" class="note-link-span fa-solid fa-circle-question" data-i18n="[title]Only used when the selected model offers the tier." title="Only used when the selected model offers the tier."></a>
+                                </h4>
+                                <select id="openrouter_service_tier" class="text_pole">
+                                    <option value="" data-i18n="Not set">Not set</option>
+                                    <option value="default" data-i18n="Standard">Standard</option>
+                                    <option value="flex" data-i18n="Flex: cheaper, lower priority">Flex: cheaper, lower priority</option>
+                                    <option value="priority" data-i18n="Priority: faster, pricier">Priority: faster, pricier</option>
+                                    <option value="ultrafast" data-i18n="Ultrafast: OpenAI only, pricier">Ultrafast: OpenAI only, pricier</option>
+                                </select>
+                                <label class="checkbox_label marginTopBot5" for="openrouter_service_tier_fallback" data-i18n="[title]If the tier endpoint can't serve the request, use the model's other endpoints." title="If the tier endpoint can't serve the request, use the model's other endpoints.">
+                                    <input id="openrouter_service_tier_fallback" type="checkbox" />
+                                    <span data-i18n="Fall back to standard endpoints">Fall back to standard endpoints</span>
+                                </label>
+                            </div>
                             <small class="marginTopBot5">
                                 <i class="fa-solid fa-lightbulb"></i>
                                 <span data-i18n="To use instruct formatting, switch to OpenRouter under Text Completion API.">To use instruct formatting, switch to OpenRouter under Text Completion API.</span>

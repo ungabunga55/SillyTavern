@@ -743,6 +743,8 @@ export const settingsToUpdate = {
     openrouter_providers: ['#openrouter_providers_chat', 'openrouter_providers', false, true],
     openrouter_quantizations: ['#openrouter_quantizations_chat', 'openrouter_quantizations', false, true],
     openrouter_allow_fallbacks: ['#openrouter_allow_fallbacks', 'openrouter_allow_fallbacks', true, true],
+    openrouter_service_tier: ['#openrouter_service_tier', 'openrouter_service_tier', false, true],
+    openrouter_service_tier_fallback: ['#openrouter_service_tier_fallback', 'openrouter_service_tier_fallback', true, true],
     openrouter_middleout: ['#openrouter_middleout', 'openrouter_middleout', false, true],
     tool_reasoning_mode: ['#tool_reasoning_mode', 'tool_reasoning_mode', false, false],
     moonshot_thinking_prefill: ['#moonshot_thinking_prefill', 'moonshot_thinking_prefill', true, false],
@@ -994,6 +996,8 @@ const default_settings = {
     openrouter_providers: [],
     openrouter_quantizations: [],
     openrouter_allow_fallbacks: true,
+    openrouter_service_tier: '',
+    openrouter_service_tier_fallback: true,
     openrouter_middleout: openrouter_middleout_types.ON,
     tool_reasoning_mode: tool_reasoning_modes.DISABLED,
     moonshot_thinking_prefill: false,
@@ -4202,6 +4206,8 @@ export async function createGenerationParameters(settings, model, type, messages
         generate_data.provider = settings.openrouter_providers;
         generate_data.quantizations = settings.openrouter_quantizations;
         generate_data.allow_fallbacks = settings.openrouter_allow_fallbacks;
+        generate_data.openrouter_service_tier = settings.openrouter_service_tier;
+        generate_data.openrouter_service_tier_fallback = settings.openrouter_service_tier_fallback;
         generate_data.middleout = settings.openrouter_middleout;
         if (settings.openrouter_sticky_routing && type !== 'quiet') {
             generate_data.openrouter_sticky_routing = true;
@@ -7602,6 +7608,40 @@ function getFeatherlessMaxContext(model, isUnlocked) {
     return max_128k;
 }
 
+let openRouterServiceTiersRequestId = 0;
+
+/**
+ * Marks the service tiers the selected OpenRouter model doesn't offer.
+ * @param {string} modelId OpenRouter model ID
+ */
+async function syncOpenRouterServiceTiersForModel(modelId) {
+    const requestId = ++openRouterServiceTiersRequestId;
+    let offered = null;
+
+    if (modelId.includes('/')) {
+        try {
+            const response = await fetch('/api/openrouter/models/service-tiers', {
+                method: 'POST',
+                headers: getRequestHeaders(),
+                body: JSON.stringify({ model: modelId }),
+            });
+            offered = response.ok ? await response.json() : null;
+        } catch (error) {
+            console.warn('Failed to fetch OpenRouter service tiers for model', error);
+        }
+    }
+
+    if (requestId !== openRouterServiceTiersRequestId) {
+        return;
+    }
+
+    $('#openrouter_service_tier option').each(function () {
+        const label = this.dataset.label ??= this.textContent;
+        const notOffered = Array.isArray(offered) && !['', 'default'].includes(this.value) && !offered.includes(this.value);
+        this.textContent = notOffered ? `${label} (${t`not offered by this model`})` : label;
+    });
+}
+
 async function onModelChange() {
     biasCache = undefined;
     let value = String($(this).val() || '');
@@ -7655,6 +7695,7 @@ async function onModelChange() {
         console.log('OpenRouter model changed to', value);
         oai_settings.openrouter_model = value;
         syncOpenRouterProvidersForModel(value, '#openrouter_providers_chat', oai_settings.openrouter_providers);
+        syncOpenRouterServiceTiersForModel(value);
     }
 
     if ($(this).is('#model_requesty_select')) {
@@ -9441,6 +9482,16 @@ export function initOpenAI() {
     $('#openrouter_allow_fallbacks').on('input', function () {
         oai_settings.openrouter_allow_fallbacks = !!$(this).prop('checked');
         updateOpenRouterProvidersWarning('#openrouter_providers_chat');
+        saveSettingsDebounced();
+    });
+
+    $('#openrouter_service_tier').on('change', function () {
+        oai_settings.openrouter_service_tier = String($(this).val() || '');
+        saveSettingsDebounced();
+    });
+
+    $('#openrouter_service_tier_fallback').on('input', function () {
+        oai_settings.openrouter_service_tier_fallback = !!$(this).prop('checked');
         saveSettingsDebounced();
     });
 

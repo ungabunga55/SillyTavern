@@ -7,6 +7,119 @@ import { getOpenRouterHeaders } from '../constants.js';
 export const router = express.Router();
 const API_OPENROUTER = 'https://openrouter.ai/api/v1';
 const SUPPORTED_OPENROUTER_IMAGE_FORMATS = new Set(['png', 'jpg', 'jpeg', 'webp']);
+const MODEL_ENDPOINTS_CACHE_TTL_MS = 10 * 60 * 1000;
+export const OPENROUTER_SERVICE_TIERS = Object.freeze(['default', 'flex', 'priority', 'ultrafast']);
+
+/** @type {Map<string, {at: number, endpoints: any[]}>} */
+const modelEndpointsCache = new Map();
+
+/**
+ * Fetches the endpoints of an OpenRouter model, cached for a few minutes.
+ * The last known endpoints are returned if a refresh fails.
+ * @param {string} model OpenRouter model ID, e.g. "openai/gpt-5-mini"
+ * @returns {Promise<any[]|null>} Endpoints, or null if unavailable
+ */
+export async function getOpenRouterModelEndpoints(model) {
+    const parts = String(model || '').split('/');
+    if (parts.length !== 2 || parts.some(part => !part)) {
+        return null;
+    }
+
+    const cached = modelEndpointsCache.get(model);
+    if (cached && Date.now() - cached.at < MODEL_ENDPOINTS_CACHE_TTL_MS) {
+        return cached.endpoints;
+    }
+
+    try {
+        const response = await fetch(`${API_OPENROUTER}/models/${parts.map(encodeURIComponent).join('/')}/endpoints`, {
+            method: 'GET',
+            headers: { 'Accept': 'application/json' },
+            signal: AbortSignal.timeout(5000),
+        });
+
+        if (!response.ok) {
+            console.warn(`OpenRouter endpoints lookup for ${model} failed: ${response.status}`);
+            return cached?.endpoints ?? null;
+        }
+
+        /** @type {any} */
+        const data = await response.json();
+        const endpoints = data?.data?.endpoints;
+        if (!Array.isArray(endpoints)) {
+            return cached?.endpoints ?? null;
+        }
+
+        modelEndpointsCache.set(model, { at: Date.now(), endpoints });
+        return endpoints;
+    } catch (error) {
+        console.warn(`OpenRouter endpoints lookup for ${model} failed:`, error.message);
+        return cached?.endpoints ?? null;
+    }
+}
+
+/**
+ * Lists the non-standard service tiers offered by a model's endpoints.
+ * @param {any[]} endpoints Model endpoints
+ * @returns {string[]} Service tiers
+ */
+export function getOpenRouterOfferedServiceTiers(endpoints) {
+    return OPENROUTER_SERVICE_TIERS.filter(tier => tier !== 'default' && endpoints.some(e => e?.service_tier === tier));
+}
+
+/**
+ * Gets endpoint tags of a service tier, limited to and ordered by the pinned providers, if any.
+ * @param {any[]} endpoints Model endpoints
+ * @param {string} tier Service tier
+ * @param {string[]} providers Pinned provider names
+ * @returns {string[]} Endpoint tags, e.g. ["openai/flex"]
+ */
+export function getOpenRouterServiceTierTags(endpoints, tier, providers) {
+    const tierEndpoints = endpoints.filter(e => e?.service_tier === tier && typeof e.tag === 'string' && e.tag);
+    const tags = providers.length === 0
+        ? tierEndpoints.map(e => e.tag)
+        : providers.flatMap(provider => tierEndpoints
+            .filter(e => String(e.provider_name).toLowerCase() === String(provider).toLowerCase())
+            .map(e => e.tag));
+    return [...new Set(tags)];
+}
+
+/**
+ * Applies the OpenRouter service tier to a chat completion request body.
+ * The tier is sent as `service_tier`. Tier endpoints are also put first in the provider order when
+ * providers are pinned, and the request is restricted to them when fallback is disabled.
+ * @see https://openrouter.ai/docs/guides/features/service-tiers
+ * @param {any} body Incoming request body
+ * @param {Record<string, any>} bodyParams Outgoing body params
+ */
+export async function applyOpenRouterServiceTier(body, bodyParams) {
+    const tier = String(body.openrouter_service_tier || '');
+    if (!OPENROUTER_SERVICE_TIERS.includes(tier)) {
+        return;
+    }
+
+    bodyParams.service_tier = tier;
+    if (tier === 'default') {
+        return;
+    }
+
+    const providers = Array.isArray(body.provider) ? body.provider : [];
+    const fallback = body.openrouter_service_tier_fallback ?? true;
+    if (providers.length === 0 && fallback) {
+        return;
+    }
+
+    const endpoints = await getOpenRouterModelEndpoints(body.model);
+    const tags = endpoints ? getOpenRouterServiceTierTags(endpoints, tier, providers) : [];
+    bodyParams.provider ??= {};
+
+    if (tags.length > 0) {
+        bodyParams.provider.order = fallback ? [...new Set([...tags, ...providers])] : tags;
+    }
+
+    if (!fallback) {
+        bodyParams.provider.allow_fallbacks = false;
+    }
+}
 
 /**
  * Extracts a sorted list of unique provider names from an OpenRouter response.
@@ -34,10 +147,12 @@ router.post('/models/providers', async (req, res) => {
             return res.sendStatus(400);
         }
 
-        const endpoint = useModelEndpoints
-            ? `/models/${modelParts.map(encodeURIComponent).join('/')}/endpoints`
-            : '/providers';
-        const response = await fetch(`${API_OPENROUTER}${endpoint}`, {
+        if (useModelEndpoints) {
+            const endpoints = await getOpenRouterModelEndpoints(model);
+            return res.json(endpoints ? getOpenRouterProviderNames({ data: { endpoints } }, true) : []);
+        }
+
+        const response = await fetch(`${API_OPENROUTER}/providers`, {
             method: 'GET',
             headers: {
                 'Accept': 'application/json',
@@ -50,9 +165,19 @@ router.post('/models/providers', async (req, res) => {
 
         /** @type {any} */
         const data = await response.json();
-        const providerNames = getOpenRouterProviderNames(data, useModelEndpoints);
+        const providerNames = getOpenRouterProviderNames(data, false);
 
         return res.json(providerNames);
+    } catch (error) {
+        console.error(error);
+        return res.sendStatus(500);
+    }
+});
+
+router.post('/models/service-tiers', async (req, res) => {
+    try {
+        const endpoints = await getOpenRouterModelEndpoints(String(req.body?.model || ''));
+        return endpoints ? res.json(getOpenRouterOfferedServiceTiers(endpoints)) : res.sendStatus(404);
     } catch (error) {
         console.error(error);
         return res.sendStatus(500);

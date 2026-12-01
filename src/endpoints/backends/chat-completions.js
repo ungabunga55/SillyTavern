@@ -77,6 +77,7 @@ import {
 import { getVertexAIAuth, getProjectIdFromServiceAccount } from '../google.js';
 import { getCookieSecret } from '../../users.js';
 import { getOpenRouterSessionId } from './openrouter-cache.js';
+import { applyOpenRouterServiceTier } from '../openrouter.js';
 import { checkClaudeCachePrefix } from './claude-cache.js';
 import { fetchFeatherlessModels } from './featherless.js';
 import { buildVeniceParameters, deriveVenicePromptCacheKey, normalizeVeniceModels } from './venice.js';
@@ -4611,6 +4612,8 @@ router.post('/generate', async function (request, response) {
                 bodyParams['provider'] ??= {};
                 bodyParams['provider']['quantizations'] = request.body.quantizations;
             }
+
+            await applyOpenRouterServiceTier(request.body, bodyParams);
 
             if (request.body.use_fallback) {
                 bodyParams['route'] = 'fallback';
