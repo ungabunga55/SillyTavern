@@ -8778,6 +8778,15 @@ export function isImageInliningSupported() {
 }
 
 /**
+ * Checks if the selected OpenAI model accepts audio and video input. Only available through the Responses API.
+ * @returns {boolean} True if audio and video can be sent
+ */
+function isOpenAIMediaUnderstandingModel() {
+    return oai_settings.openai_api_type === openai_api_types.RESPONSES
+        && /^gpt-6\.3-astra(?:$|-)/.test(String(oai_settings.openai_model || ''));
+}
+
+/**
  * Check if the model supports video inlining
  * @returns {boolean} True if the model supports video inlining
  */
@@ -8814,6 +8823,8 @@ export function isVideoInliningSupported() {
     ];
 
     switch (oai_settings.chat_completion_source) {
+        case chat_completion_sources.OPENAI:
+            return isOpenAIMediaUnderstandingModel();
         case chat_completion_sources.MAKERSUITE:
             return videoSupportedModels.some(model => oai_settings.google_model.includes(model));
         case chat_completion_sources.VERTEXAI:
@@ -8862,7 +8873,7 @@ export function isAudioInliningSupported() {
 
     switch (oai_settings.chat_completion_source) {
         case chat_completion_sources.OPENAI:
-            return audioSupportedModels.some(model => oai_settings.openai_model.includes(model));
+            return audioSupportedModels.some(model => oai_settings.openai_model.includes(model)) || isOpenAIMediaUnderstandingModel();
         case chat_completion_sources.MAKERSUITE:
             return audioSupportedModels.some(model => oai_settings.google_model.includes(model));
         case chat_completion_sources.VERTEXAI:

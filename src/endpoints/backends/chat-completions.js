@@ -1,10 +1,11 @@
 /* eslint-disable dot-notation */
 import process from 'node:process';
 import util from 'node:util';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { Transform } from 'node:stream';
 import express from 'express';
 import fetch from 'node-fetch';
+import FormData from 'form-data';
 import urlJoin from 'url-join';
 
 import {
@@ -1584,12 +1585,91 @@ function convertOpenAIResponsesContent(content) {
             });
         }
 
-        if (part?.type === 'input_audio') {
-            return part;
+        if (part?.type === 'audio_url') {
+            return { type: 'input_audio', audio_url: part.audio_url?.url ?? part.audio_url };
+        }
+
+        if (part?.type === 'input_audio' && part.input_audio?.data) {
+            const format = String(part.input_audio.format || 'mp3');
+            const mimeType = format === 'mp3' ? 'audio/mpeg' : `audio/${format}`;
+            return { type: 'input_audio', audio_url: `data:${mimeType};base64,${part.input_audio.data}` };
         }
 
         return part;
     });
+}
+
+const OPENAI_VIDEO_FILE_TTL_SECONDS = 7 * 86400;
+const openAIVideoFileIds = new Map();
+
+/**
+ * Uploads inline videos to the OpenAI Files API and replaces them with video_read references.
+ * If a reverse proxy has no Files endpoint, the videos stay inline for the proxy to upload.
+ * @param {object} requestBody Responses request body
+ * @param {string} apiUrl OpenAI API base URL
+ * @param {string} apiKey OpenAI API key
+ * @param {object} headers Extra request headers
+ * @param {boolean} isReverseProxy Whether apiUrl is a reverse proxy
+ * @returns {Promise<void>}
+ */
+async function attachOpenAIVideoReferences(requestBody, apiUrl, apiKey, headers, isReverseProxy) {
+    const parts = (Array.isArray(requestBody.input) ? requestBody.input : [])
+        .flatMap(item => Array.isArray(item?.content) ? item.content : [])
+        .filter(part => part?.type === 'input_video');
+
+    if (!parts.length) {
+        return;
+    }
+
+    const now = Date.now();
+    for (const [cacheKey, entry] of openAIVideoFileIds) {
+        if (entry.expiresAt <= now) {
+            openAIVideoFileIds.delete(cacheKey);
+        }
+    }
+
+    const keyHash = createHash('sha256').update(`${apiUrl}|${apiKey}`).digest('hex');
+    for (const part of parts) {
+        const match = /^data:([^;,]+);base64,(.*)$/s.exec(String(part.video_url || ''));
+        if (!match) {
+            throw new Error('Video input requires an inline base64 video.');
+        }
+
+        const [, mimeType, base64Data] = match;
+        const cacheKey = `${keyHash}|${createHash('sha256').update(base64Data).digest('hex')}`;
+        let fileId = openAIVideoFileIds.get(cacheKey)?.fileId;
+        if (!fileId) {
+            const extension = { 'video/quicktime': 'mov', 'video/x-matroska': 'mkv' }[mimeType] ?? mimeType.split('/')[1] ?? 'mp4';
+            const formData = new FormData();
+            formData.append('purpose', 'user_data');
+            formData.append('expires_after[anchor]', 'created_at');
+            formData.append('expires_after[seconds]', String(OPENAI_VIDEO_FILE_TTL_SECONDS));
+            formData.append('file', Buffer.from(base64Data, 'base64'), { filename: `video.${extension}`, contentType: mimeType });
+            const uploadResponse = await fetch(urlJoin(apiUrl, 'files'), {
+                method: 'POST',
+                headers: { ...headers, 'Authorization': `Bearer ${apiKey}`, ...formData.getHeaders() },
+                body: formData,
+            });
+            if (isReverseProxy && [404, 405].includes(uploadResponse.status)) {
+                return;
+            }
+            if (!uploadResponse.ok) {
+                throw new Error(`Video upload failed: ${uploadResponse.status} ${await uploadResponse.text()}`);
+            }
+            fileId = (/** @type {any} */ (await uploadResponse.json())).id;
+            openAIVideoFileIds.set(cacheKey, { fileId, expiresAt: now + (OPENAI_VIDEO_FILE_TTL_SECONDS - 86400) * 1000 });
+        }
+
+        for (const key of Object.keys(part)) {
+            delete part[key];
+        }
+        Object.assign(part, { type: 'input_video_reference', execution: 'server', file_id: fileId });
+    }
+
+    requestBody.tools = Array.isArray(requestBody.tools) ? requestBody.tools : [];
+    if (!requestBody.tools.some(tool => tool?.type === 'video_read')) {
+        requestBody.tools.push({ type: 'video_read', execution: 'server' });
+    }
 }
 
 /**
@@ -4502,7 +4582,7 @@ router.post('/generate', async function (request, response) {
                 bodyParams['prompt_cache_key'] = promptCacheKey;
             }
 
-            embedOpenRouterMedia(request.body.messages, { audio: true, video: false });
+            embedOpenRouterMedia(request.body.messages, { audio: !useOpenAIResponsesApi, video: false });
         } else if (request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.AGENTROUTER) {
             apiUrl = API_AGENTROUTER;
             apiKey = readSecret(request.user.directories, SECRET_KEYS.AGENTROUTER, request.body.secret_id);
@@ -5147,6 +5227,7 @@ router.post('/generate', async function (request, response) {
         let requestBody;
         if (useOpenAIResponsesApi) {
             requestBody = buildOpenAIResponsesRequestBody(request, bodyParams, responsesInput);
+            await attachOpenAIVideoReferences(requestBody, apiUrl, apiKey, headers, Boolean(request.body.reverse_proxy));
         } else if (useMetaResponsesApi) {
             requestBody = buildMetaResponsesRequestBody(request, bodyParams, responsesInput);
         } else {
