@@ -649,7 +649,7 @@ export function convertGooglePrompt(messages, model, useSysPrompt, names) {
                     };
 
                     // https://ai.google.dev/gemini-api/docs/gemini-3#media_resolution
-                    if (/gemini-[34]/.test(model) && mediaResolution) {
+                    if (/gemini-(?:[34]|helium)/.test(model) && mediaResolution) {
                         part.mediaResolution = {
                             level: mediaResolution,
                         };
@@ -697,14 +697,14 @@ export function convertGooglePrompt(messages, model, useSysPrompt, names) {
 
         // https://ai.google.dev/gemini-api/docs/gemini-3#migrating_from_other_models
         // Inject stored thought signatures, or fall back to bypass magic for Gemini 3
-        if (/gemini-[34]/.test(model) || /gemini-2\.5/.test(model)) {
+        if (/gemini-(?:[34]|helium)/.test(model) || /gemini-2\.5/.test(model)) {
             const skipSignatureMagic = 'skip_thought_signature_validator';
             const textSignature = message.signature;
 
             parts.forEach((part) => {
                 if (enableThoughtSignatures && textSignature && typeof part.text === 'string') {
                     part.thoughtSignature = textSignature;
-                } else if (/gemini-[34]/.test(model)) {
+                } else if (/gemini-(?:[34]|helium)/.test(model)) {
                     // Gemini 3: Fall back to bypass magic for function calls (mandatory) and images
                     if (part.functionCall && !part.thoughtSignature) {
                         part.thoughtSignature = skipSignatureMagic;
@@ -1307,7 +1307,12 @@ export function calculateClaudeBudgetTokens(maxTokens, reasoningEffort, stream, 
  * @returns {boolean} Whether temperature, topP, and topK must be omitted
  */
 export function isGeminiNoSamplingModel(model) {
-    const match = /^gemini-(\d+)(?:\.(\d+))?(?:-(.+))?$/.exec(String(model || '').toLowerCase());
+    const name = String(model || '').toLowerCase();
+    if (/^gemini-helium(?:$|-)/.test(name)) {
+        return true;
+    }
+
+    const match = /^gemini-(\d+)(?:\.(\d+))?(?:-(.+))?$/.exec(name);
     if (!match) {
         return false;
     }
@@ -1435,11 +1440,12 @@ export function calculateGoogleBudgetTokens(maxTokens, reasoningEffort, model) {
     }
 
     function getGemini4Budget() {
-        // Supports low, medium and high thinking levels (no minimal). Hydrogen and Neon add xhigh.
+        // Supports low, medium and high thinking levels. Hydrogen, Neon and Helium add xhigh; only Helium has minimal.
         switch (reasoningEffort) {
             case REASONING_EFFORT.auto:
                 return null;
             case REASONING_EFFORT.min:
+                return /-helium/.test(model) ? 'minimal' : 'low';
             case REASONING_EFFORT.low:
                 return 'low';
             case REASONING_EFFORT.medium:
@@ -1448,7 +1454,7 @@ export function calculateGoogleBudgetTokens(maxTokens, reasoningEffort, model) {
                 return 'high';
             case REASONING_EFFORT.xhigh:
             case REASONING_EFFORT.max:
-                return /-(hydrogen|neon)/.test(model) ? 'xhigh' : 'high';
+                return /-(hydrogen|neon|helium)/.test(model) ? 'xhigh' : 'high';
         }
 
         return null;
@@ -1474,7 +1480,7 @@ export function calculateGoogleBudgetTokens(maxTokens, reasoningEffort, model) {
         return null;
     }
 
-    if (/gemini-4[.\d]*-(argon|carbon|hydrogen|neon)/.test(model)) {
+    if (/gemini-(?:4[.\d]*-(argon|carbon|hydrogen|neon)|helium)/.test(model)) {
         return getGemini4Budget();
     }
 

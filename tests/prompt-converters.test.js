@@ -265,6 +265,16 @@ describe('calculateGoogleBudgetTokens', () => {
         test('max returns high', () => expect(mod.calculateGoogleBudgetTokens(8192, 'max', 'gemini-3.0-pro')).toBe('high'));
     });
 
+    describe('gemini-helium', () => {
+        test('auto returns null', () => expect(mod.calculateGoogleBudgetTokens(8192, 'auto', 'gemini-helium')).toBeNull());
+        test('min returns minimal', () => expect(mod.calculateGoogleBudgetTokens(8192, 'min', 'gemini-helium')).toBe('minimal'));
+        test('low returns low', () => expect(mod.calculateGoogleBudgetTokens(8192, 'low', 'gemini-helium')).toBe('low'));
+        test('medium returns medium', () => expect(mod.calculateGoogleBudgetTokens(8192, 'medium', 'gemini-helium')).toBe('medium'));
+        test('high returns high', () => expect(mod.calculateGoogleBudgetTokens(8192, 'high', 'gemini-helium')).toBe('high'));
+        test('xhigh returns xhigh', () => expect(mod.calculateGoogleBudgetTokens(8192, 'xhigh', 'gemini-helium')).toBe('xhigh'));
+        test('max returns xhigh', () => expect(mod.calculateGoogleBudgetTokens(8192, 'max', 'gemini-helium')).toBe('xhigh'));
+    });
+
     describe('flash (non-gemini-3)', () => {
         test('auto returns -1', () => {
             expect(mod.calculateGoogleBudgetTokens(8192, 'auto', 'gemini-2.0-flash')).toBe(-1);
@@ -330,6 +340,7 @@ describe('isGeminiNoSamplingModel', () => {
         'gemini-4-carbon',
         'gemini-4-hydrogen',
         'gemini-4-neon',
+        'gemini-helium',
         'gemini-4',
         'gemini-4.1',
         'gemini-5',

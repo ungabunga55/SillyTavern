@@ -943,16 +943,17 @@ function sanitizeSurplusRequestBody(requestBody, request) {
         // Gemini 4+ only returns thought summaries when asked through Google's thinking_config
         // (reasoning_effort never yields them on Carbon), and the two can't be combined,
         // so the effort is sent as thinking_level instead.
-        if (Number(nativeModel.match(/^gemini-(\d+)(?:$|[-.])/)?.[1]) >= 4) {
+        const isHelium = /^gemini-helium(?:$|-)/.test(nativeModel);
+        if (isHelium || Number(nativeModel.match(/^gemini-(\d+)(?:$|[-.])/)?.[1]) >= 4) {
             delete requestBody.reasoning_effort;
             const thinkingConfig = {};
             if (includeReasoning) thinkingConfig.include_thoughts = true;
             if (hasEffort) {
                 const isXhigh = ['xhigh', 'max'].includes(effort);
-                // xhigh only exists on Hydrogen and Neon; there is no level below low.
+                // xhigh only exists on Hydrogen, Neon and Helium; minimal only on Helium.
                 thinkingConfig.thinking_level = isXhigh
-                    ? (/^gemini-4-(?:hydrogen|neon)(?:$|-)/.test(nativeModel) ? 'xhigh' : 'high')
-                    : (effort === 'min' ? 'low' : effort);
+                    ? (isHelium || /^gemini-4-(?:hydrogen|neon)(?:$|-)/.test(nativeModel) ? 'xhigh' : 'high')
+                    : (effort === 'min' ? (isHelium ? 'minimal' : 'low') : effort);
             }
             if (Object.keys(thinkingConfig).length > 0) {
                 requestBody.extra_body = { google: { thinking_config: thinkingConfig } };
@@ -2722,7 +2723,7 @@ async function sendMakerSuiteRequest(request, response) {
             'gemini-3.1-flash-image-preview',
         ];
 
-        const isThinkingConfigModel = m => (/^gemini-2.5-(flash|pro)/.test(m) && !/-image(-preview)?$/.test(m)) || (/^gemini-3[.\d]*-(flash|pro)/.test(m)) || /^gemini-4[.\d]*-(argon|carbon|hydrogen|neon)/.test(m);
+        const isThinkingConfigModel = m => (/^gemini-2.5-(flash|pro)/.test(m) && !/-image(-preview)?$/.test(m)) || (/^gemini-3[.\d]*-(flash|pro)/.test(m)) || /^gemini-(?:4[.\d]*-(argon|carbon|hydrogen|neon)|helium)/.test(m);
         const isImageSizeModel = m => /^gemini-[34]/.test(m);
 
         const noSearchModels = [
