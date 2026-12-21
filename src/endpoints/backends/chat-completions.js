@@ -406,7 +406,7 @@ function isClaudeVerbosityModel(model) {
  * @returns {boolean} True if adaptive thinking is forced on
  */
 function isClaudeForcedAdaptiveThinkingModel(model) {
-    return /^claude-(?:fable-5|mythos-5|mythos-preview|opus-5-5|sonnet-5-5|haiku-5-5)(?:$|-)/.test(getClaudeModelId(model));
+    return /^claude-(?:fable-5|mythos-5|mythos-preview|opus-5-[56]|sonnet-5-[56]|haiku-5-5)(?:$|-)/.test(getClaudeModelId(model));
 }
 
 /**
@@ -2425,8 +2425,8 @@ async function sendClaudeRequest(request, response) {
         const noSamplingModel = isClaudeNoSamplingModel(claudeModel);
         const forcedAdaptiveModel = isClaudeForcedAdaptiveThinkingModel(claudeModel);
         const omittedThinkingDisplayModel = noSamplingModel;
-        const noForcedToolsModel = /^claude-(?:(?:fable|mythos)-5-[12]|opus-5-5|sonnet-5-5)(?:$|-)/.test(getClaudeModelId(claudeModel));
-        const enforcedThinkingBindingModel = /^claude-(?:fable|mythos)-5-2(?:$|-)/.test(getClaudeModelId(claudeModel));
+        const noForcedToolsModel = /^claude-(?:(?:fable|mythos)-5-[12]|(?:opus|sonnet)-5-[56])(?:$|-)/.test(getClaudeModelId(claudeModel));
+        const enforcedThinkingBindingModel = /^claude-(?:(?:fable|mythos)-5-2|(?:opus|sonnet)-5-6)(?:$|-)/.test(getClaudeModelId(claudeModel));
         // Add custom stop sequences
         const stopSequences = [];
         if (Array.isArray(request.body.stop)) {
@@ -2468,7 +2468,7 @@ async function sendClaudeRequest(request, response) {
             }
         }
 
-        // Structured output is a forced tool on older models. Fable/Mythos 5.1+, Opus 5.5, and Sonnet 5.5
+        // Structured output is a forced tool on older models. Fable/Mythos 5.1+, Opus 5.5+, and Sonnet 5.5+
         // reject forced tool_choice and output_config.format, so use a strict tool with auto choice.
         if (request.body.json_schema) {
             if (noForcedToolsModel) {
@@ -2570,7 +2570,7 @@ async function sendClaudeRequest(request, response) {
             delete requestBody.top_k;
         }
 
-        // Fable/Mythos 5.2 reject replayed thinking blocks after any edit to the earlier prompt. Drop them instead.
+        // Fable/Mythos 5.2, Opus 5.6, and Sonnet 5.6 reject replayed thinking blocks after any edit to the earlier prompt. Drop them instead.
         const replaysThinking = requestBody.messages.some(message => Array.isArray(message.content)
             && message.content.some(block => ['thinking', 'redacted_thinking'].includes(block?.type)));
         if (enforcedThinkingBindingModel && replaysThinking && requestBody.thinking?.type === 'adaptive') {

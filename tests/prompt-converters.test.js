@@ -965,6 +965,8 @@ describe('convertClaudeMessages', () => {
         ['claude-fable-5-1', true],
         ['claude-fable-5', true],
         ['claude-mythos-5-20260701', true],
+        ['claude-opus-5-6', true],
+        ['claude-sonnet-5-6', true],
         ['claude-opus-5', true],
         ['claude-opus-5-20260725', true],
         ['claude-opus-4-8', true],
@@ -978,6 +980,8 @@ describe('convertClaudeMessages', () => {
         ['claude-opus-5', true, true],
         [' CLAUDE-OPUS-5-20260725 ', true, true],
         ['claude-opus-5', false, false],
+        ['claude-opus-5-5', true, false],
+        ['claude-opus-5-6', true, false],
         ['claude-opus-4-8', true, false],
         ['claude-sonnet-5', true, false],
     ])('detects disabled thinking support for %s', (model, disabled, expected) => {
