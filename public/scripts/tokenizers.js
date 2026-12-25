@@ -1,7 +1,8 @@
 import { localforage } from '../lib.js';
 import { characters, event_types, eventSource, main_api, nai_settings, online_status, this_chid } from '../script.js';
 import { power_user, registerDebugFunction } from './power-user.js';
-import { chat_completion_sources, getChatCompletionModel, isClaudeNewTokenizerModel, model_list, oai_settings } from './openai.js';
+import { chat_completion_sources, getChatCompletionModel, isClaudeNewTokenizerModel, isGeminiWire, model_list, oai_settings } from './openai.js';
+import { getInferhubNativeModel } from './inferhub.js';
 import { groups, selected_group } from './group-chats.js';
 import { getStringHash } from './utils.js';
 import { kai_flags, kai_settings } from './kai-settings.js';
@@ -573,7 +574,10 @@ function counterWrapperOpenAIAsync(text) {
  * @returns {number} Adjusted token count
  */
 function adjustClaudeTokenCount(tokenCount) {
-    return isClaudeNewTokenizerModel(getChatCompletionModel())
+    const model = oai_settings.chat_completion_source === chat_completion_sources.INFERHUB
+        ? getInferhubNativeModel(oai_settings.inferhub_model)
+        : getChatCompletionModel();
+    return isClaudeNewTokenizerModel(model)
         ? Math.ceil(tokenCount * CLAUDE_NEW_TOKENIZER_MULTIPLIER)
         : tokenCount;
 }
@@ -790,11 +794,16 @@ export function getTokenizerModel() {
         }
     }
 
-    if (oai_settings.chat_completion_source == chat_completion_sources.SURPLUS && oai_settings.surplus_model) {
-        const model = oai_settings.surplus_model.toLowerCase();
+    if (oai_settings.chat_completion_source == chat_completion_sources.SURPLUS && oai_settings.surplus_model ||
+        oai_settings.chat_completion_source == chat_completion_sources.INFERHUB && oai_settings.inferhub_model) {
+        const model = oai_settings.chat_completion_source == chat_completion_sources.INFERHUB
+            ? getInferhubNativeModel(oai_settings.inferhub_model)
+            : oai_settings.surplus_model.toLowerCase();
 
         if (model.startsWith('claude')) {
             return claudeTokenizer;
+        } else if (isGeminiWire()) {
+            return gemmaTokenizer;
         } else if (model.includes('deepseek')) {
             return deepseekTokenizer;
         } else if (model.includes('qwen') || model.includes('qwq') || model.includes('kimi') || model.includes('glm')) {

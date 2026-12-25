@@ -81,6 +81,8 @@ import { getOpenRouterSessionId } from './openrouter-cache.js';
 import { applyOpenRouterServiceTier } from '../openrouter.js';
 import { checkClaudeCachePrefix } from './claude-cache.js';
 import { fetchFeatherlessModels } from './featherless.js';
+import { API_INFERHUB, getInferhubHeaders, isInferhubChatModel } from './inferhub.js';
+import { getInferhubNativeModel, isInferhubClaudeModel, isInferhubGeminiModel } from '../../../public/scripts/inferhub.js';
 import { buildVeniceParameters, deriveVenicePromptCacheKey, normalizeVeniceModels } from './venice.js';
 
 const API_OPENAI = 'https://api.openai.com/v1';
@@ -809,10 +811,10 @@ function getSurplusGenericReasoningEffort(effort) {
  * Claude models don't come through here: they use the Anthropic Messages endpoint (see sendClaudeRequest).
  * @param {Record<string, any>} requestBody Request payload to mutate
  * @param {express.Request} request Express request
+ * @param {string} [nativeModel] Lower-cased model id used by the original provider
  */
-function sanitizeSurplusRequestBody(requestBody, request) {
+function sanitizeSurplusRequestBody(requestBody, request, nativeModel = getSurplusModelParts(request.body.model).nativeModel) {
     const body = request.body;
-    const { nativeModel } = getSurplusModelParts(body.model);
     const family = getSurplusModelFamily(nativeModel);
     const includeReasoning = Boolean(body.include_reasoning);
     const effort = String(body.reasoning_effort || 'auto');
@@ -1123,6 +1125,40 @@ function sanitizeSurplusRequestBody(requestBody, request) {
         requestBody.reasoning_effort = reasoningEffort;
     } else {
         delete requestBody.reasoning_effort;
+    }
+}
+
+/**
+ * Applies the request rules of the original provider to an InferHub chat completions request.
+ * Same restrictions as Surplus Intelligence, except that InferHub controls reasoning of every model
+ * through reasoning_effort and translates tools and max_tokens for the upstream itself.
+ * Claude and Gemini models don't come through here: they use their native endpoints.
+ * @param {Record<string, any>} requestBody Request payload to mutate
+ * @param {express.Request} request Express request
+ */
+function sanitizeInferhubRequestBody(requestBody, request) {
+    const { tools, tool_choice: toolChoice } = requestBody;
+    const nativeModel = getInferhubNativeModel(request.body.model);
+    const family = getSurplusModelFamily(nativeModel);
+    const effort = String(request.body.reasoning_effort || 'auto');
+
+    sanitizeSurplusRequestBody(requestBody, request, nativeModel);
+
+    delete requestBody.thinking;
+    delete requestBody.tool_stream;
+    delete requestBody.reasoning_effort;
+    if (['zai', 'moonshot', 'deepseek'].includes(family) && !request.body.include_reasoning) {
+        requestBody.reasoning_effort = 'none';
+    } else if (effort !== 'auto') {
+        requestBody.reasoning_effort = effort === 'min' ? 'minimal' : effort;
+    }
+
+    requestBody.max_tokens = requestBody.max_tokens ?? requestBody.max_completion_tokens;
+    delete requestBody.max_completion_tokens;
+
+    if (family === 'openai' && Array.isArray(tools) && tools.length > 0) {
+        requestBody.tools = tools;
+        requestBody.tool_choice = toolChoice;
     }
 }
 
@@ -2387,16 +2423,19 @@ function toClaudeStrictSchema(schema) {
  * Sends a request to Claude API.
  * @param {express.Request} request Express request
  * @param {express.Response} response Express response
+ * @param {Record<string, string>} [routingHeaders] InferHub routing headers
  */
-async function sendClaudeRequest(request, response) {
+async function sendClaudeRequest(request, response, routingHeaders = {}) {
     // Surplus Intelligence serves Claude models through its Anthropic Messages endpoint with the same request format.
     const isSurplus = request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.SURPLUS;
-    const apiUrl = isSurplus ? API_SURPLUS_ANTHROPIC : new URL(request.body.reverse_proxy || API_CLAUDE).toString();
-    const apiKey = isSurplus
-        ? readSecret(request.user.directories, SECRET_KEYS.SURPLUS, request.body.secret_id)
+    // InferHub does the same on its /v1/messages endpoint.
+    const isInferhub = request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.INFERHUB;
+    const apiUrl = isInferhub ? `${API_INFERHUB}/v1` : isSurplus ? API_SURPLUS_ANTHROPIC : new URL(request.body.reverse_proxy || API_CLAUDE).toString();
+    const apiKey = isSurplus || isInferhub
+        ? readSecret(request.user.directories, isInferhub ? SECRET_KEYS.INFERHUB : SECRET_KEYS.SURPLUS, request.body.secret_id)
         : request.body.reverse_proxy ? request.body.proxy_password : readSecret(request.user.directories, SECRET_KEYS.CLAUDE, request.body.secret_id);
     // Capability checks use the dashed Claude id (claude-opus-5.5 -> claude-opus-5-5); the request keeps the catalog id.
-    const claudeModel = isSurplus ? getSurplusModelParts(request.body.model).claudeModel : request.body.model;
+    const claudeModel = isInferhub ? getInferhubNativeModel(request.body.model) : isSurplus ? getSurplusModelParts(request.body.model).claudeModel : request.body.model;
     const divider = '-'.repeat(process.stdout.columns);
 
     if (!apiKey) {
@@ -2410,7 +2449,7 @@ async function sendClaudeRequest(request, response) {
         request.socket.on('close', function () {
             controller.abort();
         });
-        const additionalHeaders = isSurplus ? getSurplusRoutingHeaders(request.body) : {};
+        const additionalHeaders = isInferhub ? { ...routingHeaders } : isSurplus ? getSurplusRoutingHeaders(request.body) : {};
         const betaHeaders = [];
         const useTools = Array.isArray(request.body.tools) && request.body.tools.length > 0;
         const useSystemPrompt = Boolean(request.body.use_sysprompt);
@@ -2618,7 +2657,7 @@ async function sendClaudeRequest(request, response) {
             if (!generateResponse.ok) {
                 const generateResponseText = await generateResponse.text();
                 console.warn(color.red(`Claude API returned error: ${generateResponse.status} ${generateResponse.statusText}\n${generateResponseText}\n${divider}`));
-                return isSurplus
+                return isSurplus || isInferhub
                     ? response.status(500).send({ error: { message: tryParse(generateResponseText)?.error?.message || generateResponseText } })
                     : response.status(500).send({ error: true });
             }
@@ -2649,10 +2688,13 @@ async function sendClaudeRequest(request, response) {
  * Sends a request to Google AI API.
  * @param {express.Request} request Express request
  * @param {express.Response} response Express response
+ * @param {Record<string, string>} [routingHeaders] InferHub routing headers
  */
-async function sendMakerSuiteRequest(request, response) {
+async function sendMakerSuiteRequest(request, response, routingHeaders = {}) {
     const useVertexAi = request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.VERTEXAI;
-    const apiName = useVertexAi ? 'Google Vertex AI' : 'Google AI Studio';
+    // InferHub serves Gemini models through its native Gemini endpoint with the same request format.
+    const isInferhub = request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.INFERHUB;
+    const apiName = isInferhub ? 'InferHub' : useVertexAi ? 'Google Vertex AI' : 'Google AI Studio';
     let apiUrl;
     let apiKey;
 
@@ -2671,6 +2713,14 @@ async function sendMakerSuiteRequest(request, response) {
             console.warn(`${apiName} authentication failed: ${error.message}`);
             return response.status(400).send({ error: true, message: error.message });
         }
+    } else if (isInferhub) {
+        apiUrl = new URL(API_INFERHUB);
+        apiKey = readSecret(request.user.directories, SECRET_KEYS.INFERHUB, request.body.secret_id);
+
+        if (!apiKey) {
+            console.warn(`${apiName} API key is missing.`);
+            return response.status(400).send({ error: true });
+        }
     } else {
         apiUrl = new URL(request.body.reverse_proxy || API_MAKERSUITE);
         apiKey = request.body.reverse_proxy ? request.body.proxy_password : readSecret(request.user.directories, SECRET_KEYS.MAKERSUITE, request.body.secret_id);
@@ -2684,10 +2734,11 @@ async function sendMakerSuiteRequest(request, response) {
         authType = 'api_key';
     }
 
-    const model = String(request.body.model);
+    // Capability checks use the native Gemini id; the request URL keeps the catalog id.
+    const model = isInferhub ? getInferhubNativeModel(request.body.model) : String(request.body.model);
     const stream = Boolean(request.body.stream);
     const enableWebSearch = Boolean(request.body.enable_web_search);
-    const requestImages = Boolean(request.body.request_images);
+    const requestImages = Boolean(request.body.request_images) && !isInferhub;
     const reasoningEffort = String(request.body.reasoning_effort);
     const includeReasoning = Boolean(request.body.include_reasoning);
     const aspectRatio = String(request.body.request_image_aspect_ratio);
@@ -2818,7 +2869,7 @@ async function sendMakerSuiteRequest(request, response) {
             generationConfig: generationConfig,
         };
 
-        if (!useVertexAi) {
+        if (!useVertexAi && !isInferhub) {
             body.store = Boolean(request.body.makersuite_store);
         }
 
@@ -2921,6 +2972,9 @@ async function sendMakerSuiteRequest(request, response) {
                 url = `${apiUrl.toString().replace(/\/$/, '')}/v1/publishers/google/models/${model}:${responseType}${stream ? '?alt=sse' : ''}`;
                 headers['Authorization'] = authHeader;
             }
+        } else if (isInferhub) {
+            url = `${API_INFERHUB}/v1beta/models/${request.body.model}:${responseType}${stream ? '?alt=sse' : ''}`;
+            headers = { ...headers, 'x-goog-api-key': apiKey, ...routingHeaders };
         } else {
             url = `${apiUrl.toString().replace(/\/$/, '')}/${apiVersion}/models/${model}:${responseType}?key=${apiKey}${stream ? '&alt=sse' : ''}`;
         }
@@ -4243,6 +4297,10 @@ router.post('/status', async function (request, statusResponse) {
             apiUrl = API_SURPLUS;
             apiKey = readSecret(request.user.directories, SECRET_KEYS.SURPLUS, request.body.secret_id);
             headers = {};
+        } else if (request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.INFERHUB) {
+            apiUrl = `${API_INFERHUB}/v1`;
+            apiKey = readSecret(request.user.directories, SECRET_KEYS.INFERHUB, request.body.secret_id);
+            headers = {};
         } else if (request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.MINIMAX) {
             const defaultApiUrl = request.body.minimax_endpoint === MINIMAX_ENDPOINT.CN
                 ? API_MINIMAX_CN : API_MINIMAX;
@@ -4360,6 +4418,10 @@ router.post('/status', async function (request, statusResponse) {
 
             if (request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.SURPLUS && Array.isArray(data?.data)) {
                 data.data = data.data.filter(isSurplusChatModel);
+            }
+
+            if (request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.INFERHUB && Array.isArray(data?.data)) {
+                data.data = data.data.filter(isInferhubChatModel);
             }
 
             if (request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.CHUTES && Array.isArray(data?.data)) {
@@ -4525,8 +4587,13 @@ router.post('/generate', async function (request, response) {
                 getPromptNames(request));
         }
 
+        const isInferhub = request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.INFERHUB;
+        const inferhubHeaders = isInferhub
+            ? await getInferhubHeaders(request.body, String(request.user?.profile?.handle ?? ''), getCookieSecret(globalThis.DATA_ROOT))
+            : {};
+        const isInferhubGemini = isInferhub && isInferhubGeminiModel(request.body.model);
         if (request.body.json_schema?.value) {
-            request.body.json_schema.value = flattenSchema(request.body.json_schema.value, request.body.chat_completion_source);
+            request.body.json_schema.value = flattenSchema(request.body.json_schema.value, isInferhubGemini ? CHAT_COMPLETION_SOURCES.MAKERSUITE : request.body.chat_completion_source);
         }
 
         switch (request.body.chat_completion_source) {
@@ -4534,6 +4601,14 @@ router.post('/generate', async function (request, response) {
             case CHAT_COMPLETION_SOURCES.SURPLUS:
                 if (getSurplusModelFamily(getSurplusModelParts(request.body.model).nativeModel) === 'claude') {
                     return await sendClaudeRequest(request, response);
+                }
+                break;
+            case CHAT_COMPLETION_SOURCES.INFERHUB:
+                if (isInferhubClaudeModel(request.body.model)) {
+                    return await sendClaudeRequest(request, response, inferhubHeaders);
+                }
+                if (isInferhubGemini) {
+                    return await sendMakerSuiteRequest(request, response, inferhubHeaders);
                 }
                 break;
             case CHAT_COMPLETION_SOURCES.AI21: return await sendAI21Request(request, response);
@@ -5125,6 +5200,12 @@ router.post('/generate', async function (request, response) {
             apiKey = readSecret(request.user.directories, SECRET_KEYS.SURPLUS, request.body.secret_id);
             headers = getSurplusRoutingHeaders(request.body);
             bodyParams = {};
+        } else if (request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.INFERHUB) {
+            apiUrl = `${API_INFERHUB}/v1`;
+            apiKey = readSecret(request.user.directories, SECRET_KEYS.INFERHUB, request.body.secret_id);
+            headers = inferhubHeaders;
+            bodyParams = {};
+            embedOpenRouterMedia(request.body.messages, { audio: true, video: true });
         } else if (request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.WORKERS_AI) {
             apiKey = readSecret(request.user.directories, SECRET_KEYS.WORKERS_AI, request.body.secret_id);
             const accountId = String(request.body.workers_ai_account_id || '').trim();
@@ -5282,6 +5363,10 @@ router.post('/generate', async function (request, response) {
 
         if (request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.SURPLUS) {
             sanitizeSurplusRequestBody(requestBody, request);
+        }
+
+        if (request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.INFERHUB) {
+            sanitizeInferhubRequestBody(requestBody, request);
         }
 
         if (request.body.chat_completion_source === CHAT_COMPLETION_SOURCES.FIREWORKS) {

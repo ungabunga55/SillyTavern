@@ -739,6 +739,7 @@ export class ToolManager {
             chat_completion_sources.MINIMAX,
             chat_completion_sources.FEATHERLESS,
             chat_completion_sources.SURPLUS,
+            chat_completion_sources.INFERHUB,
         ];
         return supportedSources.includes(settings.chat_completion_source);
     }

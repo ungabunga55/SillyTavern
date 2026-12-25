@@ -80,6 +80,7 @@ import { renderTemplateAsync } from './templates.js';
 import { SlashCommandEnumValue } from './slash-commands/SlashCommandEnumValue.js';
 import { callGenericPopup, Popup, POPUP_RESULT, POPUP_TYPE } from './popup.js';
 import { t } from './i18n.js';
+import { INFERHUB_UPSTREAMS, getInferhubNativeModel, getInferhubUpstreamRows, isInferhubClaudeModel, isInferhubGeminiModel } from './inferhub.js';
 import { ToolManager } from './tool-calling.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { COMETAPI_IGNORE_PATTERNS, IGNORE_SYMBOL, MEDIA_DISPLAY, MEDIA_TYPE } from './constants.js';
@@ -218,6 +219,7 @@ export const chat_completion_sources = {
     REQUESTY: 'requesty',
     FEATHERLESS: 'featherless',
     SURPLUS: 'surplus',
+    INFERHUB: 'inferhub',
 };
 
 const character_names_behavior = {
@@ -534,19 +536,20 @@ function getClaudeModelId(model) {
 }
 
 /**
- * Normalizes a Surplus Intelligence Claude id (claude-opus-5.5, claude-opus-4.6:web) to the dashed Claude form.
+ * Normalizes a Surplus Intelligence or InferHub Claude id (claude-opus-5.5, claude-opus-4.6:web, kiro/claude-opus-5.5)
+ * to the dashed Claude form.
  * @param {string} model Model identifier
  * @returns {string} Normalized model id
  */
-function getSurplusClaudeModelId(model) {
-    return getClaudeModelId(model).replace(/:[a-z0-9_-]+$/, '').replace(/(\d)\.(\d)/g, '$1-$2');
+function getDashedClaudeModelId(model) {
+    return getInferhubNativeModel(getClaudeModelId(model).replace(/:[a-z0-9_-]+$/, ''));
 }
 
 /**
  * Checks whether requests use the Anthropic Messages wire. That is the direct Claude source,
- * and Surplus Intelligence when a Claude model is selected (routed through its Anthropic endpoint).
+ * and Surplus Intelligence or InferHub when a Claude model is selected (routed through their Anthropic endpoints).
  * @param {string} [source] Chat completion source, defaults to the selected one
- * @param {string|null} [model] Model id, defaults to the selected Surplus Intelligence model
+ * @param {string|null} [model] Model id, defaults to the selected model of the source
  * @returns {boolean} True if the Anthropic Messages wire is used
  */
 export function isClaudeWire(source = oai_settings.chat_completion_source, model = null) {
@@ -554,7 +557,23 @@ export function isClaudeWire(source = oai_settings.chat_completion_source, model
         return true;
     }
 
+    if (source === chat_completion_sources.INFERHUB) {
+        return isInferhubClaudeModel(model ?? oai_settings.inferhub_model);
+    }
+
     return source === chat_completion_sources.SURPLUS && /^claude[-.]/.test(getClaudeModelId(model ?? oai_settings.surplus_model));
+}
+
+/**
+ * Checks whether requests use the native Gemini wire. That is Google AI Studio, Vertex AI,
+ * and InferHub when a Gemini model is selected (routed through its Gemini endpoint).
+ * @param {string} [source] Chat completion source, defaults to the selected one
+ * @param {string|null} [model] Model id, defaults to the selected InferHub model
+ * @returns {boolean} True if the Gemini wire is used
+ */
+export function isGeminiWire(source = oai_settings.chat_completion_source, model = null) {
+    return [chat_completion_sources.MAKERSUITE, chat_completion_sources.VERTEXAI].includes(source)
+        || (source === chat_completion_sources.INFERHUB && isInferhubGeminiModel(model ?? oai_settings.inferhub_model));
 }
 
 /**
@@ -779,6 +798,10 @@ export const settingsToUpdate = {
     surplus_model: ['#model_surplus_select', 'surplus_model', false, true],
     surplus_min_discount_enabled: ['#surplus_min_discount_enabled', 'surplus_min_discount_enabled', true, true],
     surplus_min_discount: ['#surplus_min_discount', 'surplus_min_discount', false, true],
+    inferhub_model: ['#model_inferhub_select', 'inferhub_model', false, true],
+    inferhub_providers: ['', 'inferhub_providers', false, true],
+    inferhub_min_discount_enabled: ['#inferhub_min_discount_enabled', 'inferhub_min_discount_enabled', true, true],
+    inferhub_min_discount: ['#inferhub_min_discount', 'inferhub_min_discount', false, true],
     nanogpt_model: ['#model_nanogpt_select', 'nanogpt_model', false, true],
     nanogpt_provider: ['#nanogpt_provider', 'nanogpt_provider', false, true],
     nanogpt_payg_override: ['#nanogpt_payg_override', 'nanogpt_payg_override', true, true],
@@ -961,6 +984,11 @@ const default_settings = {
     surplus_model: 'claude-sonnet-4.6',
     surplus_min_discount_enabled: false,
     surplus_min_discount: 30,
+    inferhub_model: 'claude-sonnet-5.5',
+    /** @type {Record<string, string[]>} Allowed upstream prefixes by model */
+    inferhub_providers: {},
+    inferhub_min_discount_enabled: false,
+    inferhub_min_discount: 60,
     nanogpt_model: 'gpt-4o-mini',
     nanogpt_provider: '',
     nanogpt_payg_override: false,
@@ -2437,6 +2465,8 @@ export function getChatCompletionModel(settings = null) {
             return settings.featherless_model;
         case chat_completion_sources.SURPLUS:
             return settings.surplus_model;
+        case chat_completion_sources.INFERHUB:
+            return settings.inferhub_model;
         default:
             console.error(`Unknown chat completion source: ${source}`);
             return '';
@@ -3160,6 +3190,26 @@ function saveModelList(data) {
         }
 
         $('#model_surplus_select').val(oai_settings.surplus_model).trigger('change');
+    }
+
+    if (oai_settings.chat_completion_source === chat_completion_sources.INFERHUB) {
+        const $select = $('#model_inferhub_select').empty();
+        model_list.sort((a, b) => String(a?.id || '').localeCompare(String(b?.id || '')));
+        const upstreams = [...new Set(model_list.map(model => String(model.owned_by)))]
+            .sort((a, b) => Number(b === 'alias') - Number(a === 'alias') || a.localeCompare(b));
+        for (const upstream of upstreams) {
+            const label = upstream === 'alias' ? t`Any provider` : (INFERHUB_UPSTREAMS[upstream] ?? upstream);
+            $select.append($('<optgroup>', { label }).append(model_list
+                .filter(model => String(model.owned_by) === upstream)
+                .map(model => new Option(model.id, model.id))));
+        }
+
+        const selectedModel = model_list.find(model => model.id === oai_settings.inferhub_model);
+        if (model_list.length > 0 && !selectedModel) {
+            oai_settings.inferhub_model = model_list.find(model => model.id === default_settings.inferhub_model)?.id ?? model_list[0].id;
+        }
+
+        $select.val(oai_settings.inferhub_model).trigger('change');
     }
 
     if (oai_settings.chat_completion_source === chat_completion_sources.FIREWORKS) {
@@ -4002,6 +4052,7 @@ export async function createGenerationParameters(settings, model, type, messages
         chat_completion_sources.MAKERSUITE,
         chat_completion_sources.CHUTES,
         chat_completion_sources.SURPLUS,
+        chat_completion_sources.INFERHUB,
     ];
 
     // Sources that support proxying
@@ -4169,7 +4220,7 @@ export async function createGenerationParameters(settings, model, type, messages
     }
 
     if (isClaudeWire(settings.chat_completion_source, model)) {
-        const disableThinking = Boolean(settings.claude_disable_thinking) && /^claude-opus-5(?:$|-)(?![56](?:$|-))/.test(getSurplusClaudeModelId(model));
+        const disableThinking = Boolean(settings.claude_disable_thinking) && /^claude-opus-5(?:$|-)(?![56](?:$|-))/.test(getDashedClaudeModelId(model));
         generate_data.top_k = Number(settings.top_k_openai);
         generate_data.use_sysprompt = settings.use_sysprompt;
         generate_data.claude_disable_thinking = disableThinking;
@@ -4248,7 +4299,7 @@ export async function createGenerationParameters(settings, model, type, messages
         generate_data.nanogpt_service_tier = settings.nanogpt_service_tier;
     }
 
-    if ([chat_completion_sources.MAKERSUITE, chat_completion_sources.VERTEXAI].includes(settings.chat_completion_source)) {
+    if (isGeminiWire(settings.chat_completion_source, model)) {
         const stopStringsLimit = 5;
         generate_data.top_k = Number(settings.top_k_openai);
         generate_data.stop = getCustomStoppingStrings(stopStringsLimit).slice(0, stopStringsLimit).filter(x => x.length >= 1 && x.length <= 16);
@@ -4447,6 +4498,21 @@ export async function createGenerationParameters(settings, model, type, messages
         generate_data.repetition_penalty = Number(settings.repetition_penalty_openai);
         if (settings.surplus_min_discount_enabled) {
             generate_data.surplus_min_discount = getSurplusMinDiscount(settings);
+        }
+    }
+
+    // InferHub serves Claude and Gemini models through their native endpoints (same requests as the direct sources)
+    // and other models through the OpenAI-compatible endpoint. The backend applies the provider-specific rules.
+    if (settings.chat_completion_source === chat_completion_sources.INFERHUB) {
+        generate_data.top_k = Number(settings.top_k_openai);
+        generate_data.min_p = Number(settings.min_p_openai);
+        generate_data.repetition_penalty = Number(settings.repetition_penalty_openai);
+        generate_data.inferhub_providers = settings.inferhub_providers?.[model] ?? [];
+        if (settings.inferhub_min_discount_enabled) {
+            generate_data.inferhub_min_discount = getInferhubMinDiscount(settings);
+        }
+        if (type !== 'quiet') {
+            generate_data.chat_id = getCurrentChatId();
         }
     }
 
@@ -4936,13 +5002,13 @@ export function getStreamingReply(data, state, { chatCompletionSource = null, ov
             state.reasoning += data?.delta?.thinking || '';
         }
         return data?.delta?.text || '';
-    } else if ([chat_completion_sources.MAKERSUITE, chat_completion_sources.VERTEXAI].includes(chat_completion_source)) {
+    } else if (isGeminiWire(chat_completion_source, model)) {
         const inlineData = data?.candidates?.[0]?.content?.parts?.filter(x => x.inlineData && !x.thought)?.map(x => x.inlineData) || [];
         if (Array.isArray(inlineData) && inlineData.length > 0) {
             state.images.push(...inlineData.map(x => `data:${x.mimeType};base64,${x.data}`).filter(isDataURL));
         }
         if (show_thoughts) {
-            state.reasoning += (data?.candidates?.[0]?.content?.parts?.filter(x => x.thought)?.map(x => x.text)?.[0] || '');
+            state.reasoning += (data?.candidates?.[0]?.content?.parts?.filter(x => x.thought)?.map(x => x.text)?.join('') || '');
         }
         // Extract thought signatures from streaming chunks (typically in final chunk)
         const parts = data?.candidates?.[0]?.content?.parts || [];
@@ -4951,7 +5017,7 @@ export function getStreamingReply(data, state, { chatCompletionSource = null, ov
                 state.signature = part.thoughtSignature;
             }
         });
-        return data?.candidates?.[0]?.content?.parts?.filter(x => !x.thought)?.map(x => x.text)?.[0] || '';
+        return data?.candidates?.[0]?.content?.parts?.filter(x => !x.thought)?.map(x => x.text)?.join('') || '';
     } else if (chat_completion_source === chat_completion_sources.COHERE) {
         return data?.delta?.message?.content?.text || data?.delta?.message?.tool_plan || '';
     } else if (chat_completion_source === chat_completion_sources.DEEPSEEK) {
@@ -5000,7 +5066,7 @@ export function getStreamingReply(data, state, { chatCompletionSource = null, ov
             }
         });
         return data.choices?.[0]?.delta?.content ?? data.choices?.[0]?.message?.content ?? data.choices?.[0]?.text ?? '';
-    } else if ([chat_completion_sources.CUSTOM, chat_completion_sources.AGENTROUTER, chat_completion_sources.VENICE, chat_completion_sources.POLLINATIONS, chat_completion_sources.AIMLAPI, chat_completion_sources.REQUESTY, chat_completion_sources.MOONSHOT, chat_completion_sources.FIREWORKS, chat_completion_sources.COMETAPI, chat_completion_sources.ELECTRONHUB, chat_completion_sources.NANOGPT, chat_completion_sources.NVIDIA, chat_completion_sources.ZAI, chat_completion_sources.SILICONFLOW, chat_completion_sources.ATLASCLOUD, chat_completion_sources.CHUTES, chat_completion_sources.WORKERS_AI, chat_completion_sources.FEATHERLESS, chat_completion_sources.SURPLUS].includes(chat_completion_source)) {
+    } else if ([chat_completion_sources.CUSTOM, chat_completion_sources.AGENTROUTER, chat_completion_sources.VENICE, chat_completion_sources.POLLINATIONS, chat_completion_sources.AIMLAPI, chat_completion_sources.REQUESTY, chat_completion_sources.MOONSHOT, chat_completion_sources.FIREWORKS, chat_completion_sources.COMETAPI, chat_completion_sources.ELECTRONHUB, chat_completion_sources.NANOGPT, chat_completion_sources.NVIDIA, chat_completion_sources.ZAI, chat_completion_sources.SILICONFLOW, chat_completion_sources.ATLASCLOUD, chat_completion_sources.CHUTES, chat_completion_sources.WORKERS_AI, chat_completion_sources.FEATHERLESS, chat_completion_sources.SURPLUS, chat_completion_sources.INFERHUB].includes(chat_completion_source)) {
         const reasoningDelta = data.choices?.filter(x => x?.delta?.reasoning_content)?.[0]?.delta?.reasoning_content
             ?? data.choices?.filter(x => x?.delta?.reasoning)?.[0]?.delta?.reasoning
             ?? '';
@@ -5646,6 +5712,7 @@ class Message {
             chat_completion_sources.VERTEXAI,
             chat_completion_sources.FIREWORKS,
             chat_completion_sources.ZAI,
+            chat_completion_sources.INFERHUB,
         ];
         const sizeThreshold = 2 * 1024 * 1024;
         const dataSize = image.length * 0.75;
@@ -6292,6 +6359,9 @@ function loadOpenAISettings(data, settings) {
     oai_settings.surplus_min_discount = getSurplusMinDiscount(oai_settings);
     $('#surplus_min_discount').val(oai_settings.surplus_min_discount);
     updateSurplusMinDiscountControls();
+    oai_settings.inferhub_min_discount = getInferhubMinDiscount(oai_settings);
+    $('#inferhub_min_discount').val(oai_settings.inferhub_min_discount);
+    updateInferhubMinDiscountControls();
     $('#openai_external_category').toggle(oai_settings.show_external_models);
     $('.reverse_proxy_warning').toggle(oai_settings.reverse_proxy !== '');
 
@@ -6408,11 +6478,69 @@ function updateSurplusMinDiscountControls() {
     $('#surplus_min_discount_block').toggleClass('opacity50p', !oai_settings.surplus_min_discount_enabled);
 }
 
+/**
+ * Gets the sanitized InferHub minimum discount percentage.
+ * @param {ChatCompletionSettings} settings Chat completion settings
+ * @returns {number} Integer percentage from 1 to 99
+ */
+function getInferhubMinDiscount(settings) {
+    const value = Math.round(Number(settings.inferhub_min_discount));
+    return Number.isFinite(value) ? clamp(value, 1, 99) : default_settings.inferhub_min_discount;
+}
+
+/**
+ * Enables the minimum discount input only while the toggle is on.
+ */
+function updateInferhubMinDiscountControls() {
+    $('#inferhub_min_discount').prop('disabled', !oai_settings.inferhub_min_discount_enabled);
+    $('#inferhub_min_discount_block').toggleClass('opacity50p', !oai_settings.inferhub_min_discount_enabled);
+}
+
+/**
+ * Fills the provider picker for the selected InferHub model. The selection is saved per model.
+ */
+function updateInferhubProviders() {
+    const model = String(oai_settings.inferhub_model || '');
+    const isPinned = model.includes('/');
+    const rows = isPinned ? [] : getInferhubUpstreamRows(model, model_list);
+    const selected = isPinned ? [] : (oai_settings.inferhub_providers?.[model] ?? []);
+    const offered = [...new Set(rows.map(row => row.owned_by))];
+    const listed = Array.isArray(model_list) ? model_list.map(row => row.owned_by).filter(x => x && x !== 'alias' && !x.includes('/')) : [];
+    const others = [...new Set([...Object.keys(INFERHUB_UPSTREAMS), ...listed, ...selected])].filter(x => !offered.includes(x)).sort();
+    const createOption = (upstream) => {
+        const pricing = rows.find(row => row.owned_by === upstream)?.pricing;
+        const price = pricing?.min_ask_in ? ` — $${pricing.min_ask_in} / $${pricing.min_ask_out}` : '';
+        return new Option(`${INFERHUB_UPSTREAMS[upstream] ?? upstream} (${upstream})${price}`, upstream, false, selected.includes(upstream));
+    };
+
+    const $select = $('#inferhub_providers').empty().prop('disabled', isPinned);
+    for (const [label, upstreams] of [[t`Offering this model`, offered], [t`Other`, others]]) {
+        if (upstreams.length > 0) {
+            $select.append($('<optgroup>', { label }).append(upstreams.map(createOption)));
+        }
+    }
+    $select.trigger('change.select2');
+    $('#inferhub_providers_pinned').toggle(isPinned);
+    updateInferhubProvidersWarning();
+}
+
+/**
+ * Warns when none of the selected providers is listed for the model.
+ */
+function updateInferhubProvidersWarning() {
+    const model = String(oai_settings.inferhub_model || '');
+    const selected = model.includes('/') ? [] : (oai_settings.inferhub_providers?.[model] ?? []);
+    const rows = getInferhubUpstreamRows(model, model_list);
+    const isUnavailable = selected.length > 0 && rows.length > 0 && !rows.some(row => selected.includes(row.owned_by));
+    $('#inferhub_providers_warning').toggleClass('displayNone', !isUnavailable);
+}
+
 function setToolReasoningControls() {
     const isEnabled = oai_settings.show_thoughts;
     const isOpenAIResponses = oai_settings.chat_completion_source === chat_completion_sources.OPENAI && oai_settings.openai_api_type === openai_api_types.RESPONSES;
     const isClaudeOpus5 = (oai_settings.chat_completion_source === chat_completion_sources.CLAUDE && /^claude-opus-5(?:$|-)(?![56](?:$|-))/.test(getClaudeModelId(oai_settings.claude_model)))
-        || (oai_settings.chat_completion_source === chat_completion_sources.SURPLUS && /^claude-opus-5(?:$|-)(?![56](?:$|-))/.test(getSurplusClaudeModelId(oai_settings.surplus_model)));
+        || (oai_settings.chat_completion_source === chat_completion_sources.SURPLUS && /^claude-opus-5(?:$|-)(?![56](?:$|-))/.test(getDashedClaudeModelId(oai_settings.surplus_model)))
+        || (oai_settings.chat_completion_source === chat_completion_sources.INFERHUB && /^claude-opus-5(?:$|-)(?![56](?:$|-))/.test(getDashedClaudeModelId(oai_settings.inferhub_model)));
     const supportsReasoningMode = isOpenAIResponses && isOpenAIReasoningModeModel(getChatCompletionModel(oai_settings));
     $('#tool_reasoning_mode').prop('disabled', !isEnabled);
     $('#openai_reasoning_effort').prop('disabled', [chat_completion_sources.ATLASCLOUD, chat_completion_sources.FIREWORKS].includes(oai_settings.chat_completion_source) && !isEnabled);
@@ -6467,24 +6595,26 @@ function setClaudePreservedThinkingControls() {
 function setClaudePromptCacheControls() {
     const mode = String(oai_settings.claude_prompt_cache_mode || 'config');
     const isDirectClaude = oai_settings.chat_completion_source === chat_completion_sources.CLAUDE;
-    const isSurplusClaude = isClaudeWire() && !isDirectClaude;
+    const isSurplusClaude = oai_settings.chat_completion_source === chat_completion_sources.SURPLUS && isClaudeWire();
+    const isInferhubClaude = oai_settings.chat_completion_source === chat_completion_sources.INFERHUB && isClaudeWire();
     const isOpenRouterClaude = oai_settings.chat_completion_source === chat_completion_sources.OPENROUTER
         && /^anthropic\/claude/i.test(String(oai_settings.openrouter_model || ''));
     const usesRuntimeSettings = mode !== 'config';
     $('#claude_prompt_cache_block').toggle(isDirectClaude);
     $('#openrouter_claude_prompt_cache_block').toggle(isOpenRouterClaude);
     $('#surplus_claude_prompt_cache_block').toggle(isSurplusClaude);
-    $('#claude_prompt_cache_mode, #openrouter_claude_prompt_cache_mode, #surplus_claude_prompt_cache_mode').val(mode);
-    $('#claude_prompt_cache_depth, #openrouter_claude_prompt_cache_depth, #surplus_claude_prompt_cache_depth')
+    $('#inferhub_claude_prompt_cache_block').toggle(isInferhubClaude);
+    $('#claude_prompt_cache_mode, #openrouter_claude_prompt_cache_mode, #surplus_claude_prompt_cache_mode, #inferhub_claude_prompt_cache_mode').val(mode);
+    $('#claude_prompt_cache_depth, #openrouter_claude_prompt_cache_depth, #surplus_claude_prompt_cache_depth, #inferhub_claude_prompt_cache_depth')
         .val(oai_settings.claude_prompt_cache_depth)
         .prop('disabled', mode !== 'depth');
-    $('#claude_prompt_cache_system, #openrouter_claude_prompt_cache_system, #surplus_claude_prompt_cache_system')
+    $('#claude_prompt_cache_system, #openrouter_claude_prompt_cache_system, #surplus_claude_prompt_cache_system, #inferhub_claude_prompt_cache_system')
         .prop('checked', Boolean(oai_settings.claude_prompt_cache_system))
         .prop('disabled', !usesRuntimeSettings || mode === 'off');
-    $('#claude_prompt_cache_history, #surplus_claude_prompt_cache_history')
+    $('#claude_prompt_cache_history, #surplus_claude_prompt_cache_history, #inferhub_claude_prompt_cache_history')
         .prop('checked', Boolean(oai_settings.claude_prompt_cache_history))
         .prop('disabled', mode !== 'automatic');
-    $('#claude_prompt_cache_ttl, #openrouter_claude_prompt_cache_ttl, #surplus_claude_prompt_cache_ttl')
+    $('#claude_prompt_cache_ttl, #openrouter_claude_prompt_cache_ttl, #surplus_claude_prompt_cache_ttl, #inferhub_claude_prompt_cache_ttl')
         .val(oai_settings.claude_prompt_cache_ttl)
         .prop('disabled', !usesRuntimeSettings || mode === 'off');
 }
@@ -7437,6 +7567,39 @@ function getSurplusMaxContext(model, isUnlocked) {
 }
 
 /**
+ * Get the maximum context size for the InferHub model
+ * @param {string} model Model identifier
+ * @param {boolean} isUnlocked Whether context limits are unlocked
+ * @returns {number} Maximum context size in tokens
+ */
+function getInferhubMaxContext(model, isUnlocked) {
+    if (isUnlocked) {
+        return unlocked_max;
+    }
+
+    const limits = getInferhubUpstreamRows(model, model_list).map(row => Number(row.input_token_limit)).filter(x => x > 0);
+    if (limits.length > 0) {
+        return Math.min(...limits);
+    }
+
+    const nativeModel = getInferhubNativeModel(model);
+    if (isInferhubClaudeModel(model)) {
+        return getClaudeMaxContext(nativeModel);
+    }
+
+    return isInferhubGeminiModel(model) ? getGeminiMaxContext(nativeModel, isUnlocked) : max_128k;
+}
+
+/**
+ * Get the maximum context size for the Claude model
+ * @param {string} model Model identifier
+ * @returns {number} Maximum context size in tokens
+ */
+function getClaudeMaxContext(model) {
+    return /^claude-(sonnet-4-5|sonnet-4-6|sonnet-5|sonnet-5-5|sonnet-5-6|opus-4-6|opus-4-7|opus-4-8|opus-5|opus-5-5|opus-5-6|haiku-5-5|fable-5|mythos-5)/.test(model) ? max_1mil : max_200k;
+}
+
+/**
  * Get the maximum context size for the Atlascloud model
  * @param {string} model Model identifier
  * @param {boolean} isUnlocked Whether context limits are unlocked
@@ -7801,6 +7964,19 @@ async function onModelChange() {
         setToolReasoningControls();
     }
 
+    if ($(this).is('#model_inferhub_select')) {
+        if (!value) {
+            console.debug('Null InferHub model selected. Ignoring.');
+            return;
+        }
+        console.log('InferHub model changed to', value);
+        oai_settings.inferhub_model = value;
+        updateInferhubProviders();
+        updateDataSourceVisibility();
+        setClaudePromptCacheControls();
+        setToolReasoningControls();
+    }
+
     if ($(this).is('#model_minimax_select')) {
         if (!value) {
             console.debug('Null MiniMax model selected. Ignoring.');
@@ -8015,12 +8191,8 @@ async function onModelChange() {
     if (oai_settings.chat_completion_source == chat_completion_sources.CLAUDE) {
         if (oai_settings.max_context_unlocked) {
             $('#openai_max_context').attr('max', unlocked_max);
-        } else if (/^claude-(sonnet-4-5|sonnet-4-6|sonnet-5|sonnet-5-5|sonnet-5-6|opus-4-6|opus-4-7|opus-4-8|opus-5|opus-5-5|opus-5-6|haiku-5-5|fable-5|mythos-5)/.test(value)) {
-            $('#openai_max_context').attr('max', max_1mil);
-        } else if (/^claude-(3|opus|haiku|sonnet)/.test(value)) {
-            $('#openai_max_context').attr('max', max_200k);
         } else {
-            $('#openai_max_context').attr('max', max_200k);
+            $('#openai_max_context').attr('max', getClaudeMaxContext(value));
         }
 
         oai_settings.openai_max_context = Math.min(oai_settings.openai_max_context, Number($('#openai_max_context').attr('max')));
@@ -8315,6 +8487,16 @@ async function onModelChange() {
         $('#temp_openai').attr('max', maxTemp).val(oai_settings.temp_openai).trigger('input');
     }
 
+    if (oai_settings.chat_completion_source === chat_completion_sources.INFERHUB) {
+        const maxContext = getInferhubMaxContext(oai_settings.inferhub_model, oai_settings.max_context_unlocked);
+        const maxTemp = isClaudeWire() ? claude_max_temp : oai_max_temp;
+        $('#openai_max_context').attr('max', maxContext);
+        oai_settings.openai_max_context = Math.min(maxContext, oai_settings.openai_max_context);
+        $('#openai_max_context').val(oai_settings.openai_max_context).trigger('input');
+        oai_settings.temp_openai = Math.min(maxTemp, oai_settings.temp_openai);
+        $('#temp_openai').attr('max', maxTemp).val(oai_settings.temp_openai).trigger('input');
+    }
+
     if (oai_settings.chat_completion_source === chat_completion_sources.MINIMAX) {
         const maxContext = oai_settings.minimax_model === 'M2-her' ? 65536 : 204800;
         $('#openai_max_context').attr('max', maxContext);
@@ -8397,6 +8579,7 @@ async function onConnectButtonClick(e) {
         [chat_completion_sources.MINIMAX]: { key: SECRET_KEYS.MINIMAX, selector: '#api_key_minimax', proxy: true },
         [chat_completion_sources.FEATHERLESS]: { key: SECRET_KEYS.FEATHERLESS, selector: '#api_key_featherless', proxy: false },
         [chat_completion_sources.SURPLUS]: { key: SECRET_KEYS.SURPLUS, selector: '#api_key_surplus', proxy: false },
+        [chat_completion_sources.INFERHUB]: { key: SECRET_KEYS.INFERHUB, selector: '#api_key_inferhub', proxy: false },
     };
 
     // Vertex AI Express version - use API key
@@ -8507,6 +8690,8 @@ function toggleChatCompletionForms() {
         $('#model_featherless_chat_select').trigger('change');
     } else if (oai_settings.chat_completion_source == chat_completion_sources.SURPLUS) {
         $('#model_surplus_select').trigger('change');
+    } else if (oai_settings.chat_completion_source == chat_completion_sources.INFERHUB) {
+        $('#model_inferhub_select').trigger('change');
     }
 
     updateDataSourceVisibility();
@@ -8519,17 +8704,20 @@ function toggleChatCompletionForms() {
 
 /**
  * Shows the controls that belong to the selected source. Controls marked with
- * data-claude-wire-only are additionally hidden for Surplus Intelligence models that aren't Claude.
+ * data-claude-wire-only are additionally hidden for Surplus Intelligence and InferHub models that aren't Claude,
+ * unless they are marked with data-gemini-wire and a Gemini model is selected.
  */
 function updateDataSourceVisibility() {
     const isClaude = isClaudeWire();
+    const isGemini = isGeminiWire();
     $('[data-source]').each(function () {
         const mode = $(this).data('source-mode');
         const validSources = $(this).data('source').split(',');
         const matchesSource = validSources.includes(oai_settings.chat_completion_source);
         const hiddenByModel = this.hasAttribute('data-claude-wire-only')
-            && oai_settings.chat_completion_source === chat_completion_sources.SURPLUS
-            && !isClaude;
+            && [chat_completion_sources.SURPLUS, chat_completion_sources.INFERHUB].includes(oai_settings.chat_completion_source)
+            && !isClaude
+            && !(isGemini && this.hasAttribute('data-gemini-wire'));
         $(this).toggle((mode !== 'except' ? matchesSource : !matchesSource) && !hiddenByModel);
     });
 }
@@ -8735,6 +8923,8 @@ export function isImageInliningSupported() {
             const surplusModel = Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.surplus_model);
             return Boolean(surplusModel?.architecture?.input_modalities?.includes('image') || surplusModel?.supported_features?.includes('vision'));
         }
+        case chat_completion_sources.INFERHUB:
+            return isInferhubInputSupported('image', visionSupportedModels);
         case chat_completion_sources.CUSTOM:
             return true;
         case chat_completion_sources.MISTRALAI:
@@ -8778,6 +8968,19 @@ export function isImageInliningSupported() {
         default:
             return false;
     }
+}
+
+/**
+ * Checks if the selected InferHub model accepts an input modality. InferHub rejects modalities the model doesn't list.
+ * @param {string} modality Input modality
+ * @param {string[]} fallbackModels Supported model names, used when the catalog has no information about the model
+ * @returns {boolean} True if the modality can be sent
+ */
+function isInferhubInputSupported(modality, fallbackModels) {
+    const rows = getInferhubUpstreamRows(oai_settings.inferhub_model, model_list).filter(row => row.modality);
+    return rows.length > 0
+        ? rows.some(row => row.modality.split(',').includes(modality))
+        : fallbackModels.some(model => getInferhubNativeModel(oai_settings.inferhub_model).includes(model));
 }
 
 /**
@@ -8843,6 +9046,8 @@ export function isVideoInliningSupported() {
             return videoSupportedModels.some(model => String(oai_settings.moonshot_model || '').includes(model));
         case chat_completion_sources.ZAI:
             return videoSupportedModels.some(model => oai_settings.zai_model.includes(model));
+        case chat_completion_sources.INFERHUB:
+            return isInferhubInputSupported('video', []);
         default:
             return false;
     }
@@ -8887,6 +9092,8 @@ export function isAudioInliningSupported() {
             return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.openrouter_model)?.architecture?.input_modalities?.includes('audio'));
         case chat_completion_sources.VENICE:
             return Boolean(Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.venice_model)?.model_spec?.capabilities?.supportsAudioInput);
+        case chat_completion_sources.INFERHUB:
+            return isInferhubInputSupported('audio', []);
         case chat_completion_sources.CUSTOM:
             return true;
         default:
@@ -8928,7 +9135,7 @@ function getEffectiveToolReasoningMode(settings = oai_settings) {
  */
 export function isReasoningSignatureSupported(settings = oai_settings) {
     // If it's Vertex AI or Makersuite, that's OK - convertGooglePrompt() will handle it later
-    const isGoogle = [chat_completion_sources.VERTEXAI, chat_completion_sources.MAKERSUITE].includes(settings.chat_completion_source);
+    const isGoogle = isGeminiWire(settings.chat_completion_source, getChatCompletionModel(settings));
     // Need a more crunchy check for OpenRouter: look for Gemini models
     const isOpenRouterGemini = settings.chat_completion_source === chat_completion_sources.OPENROUTER && /google\/gemini/i.test(settings.openrouter_model);
     return isGoogle || isOpenRouterGemini || settings.chat_completion_source === chat_completion_sources.VENICE;
@@ -9771,32 +9978,32 @@ export function initOpenAI() {
         saveSettingsDebounced();
     });
 
-    $('#claude_prompt_cache_mode, #openrouter_claude_prompt_cache_mode, #surplus_claude_prompt_cache_mode').on('input', function () {
+    $('#claude_prompt_cache_mode, #openrouter_claude_prompt_cache_mode, #surplus_claude_prompt_cache_mode, #inferhub_claude_prompt_cache_mode').on('input', function () {
         oai_settings.claude_prompt_cache_mode = String($(this).val() || 'config');
         setClaudePromptCacheControls();
         saveSettingsDebounced();
     });
 
-    $('#claude_prompt_cache_depth, #openrouter_claude_prompt_cache_depth, #surplus_claude_prompt_cache_depth').on('input', function () {
+    $('#claude_prompt_cache_depth, #openrouter_claude_prompt_cache_depth, #surplus_claude_prompt_cache_depth, #inferhub_claude_prompt_cache_depth').on('input', function () {
         const depth = Math.trunc(Number($(this).val()));
         oai_settings.claude_prompt_cache_depth = Number.isFinite(depth) && depth >= 0 ? depth : 0;
         setClaudePromptCacheControls();
         saveSettingsDebounced();
     });
 
-    $('#claude_prompt_cache_system, #openrouter_claude_prompt_cache_system, #surplus_claude_prompt_cache_system').on('input', function () {
+    $('#claude_prompt_cache_system, #openrouter_claude_prompt_cache_system, #surplus_claude_prompt_cache_system, #inferhub_claude_prompt_cache_system').on('input', function () {
         oai_settings.claude_prompt_cache_system = Boolean($(this).prop('checked'));
         setClaudePromptCacheControls();
         saveSettingsDebounced();
     });
 
-    $('#claude_prompt_cache_history, #surplus_claude_prompt_cache_history').on('input', function () {
+    $('#claude_prompt_cache_history, #surplus_claude_prompt_cache_history, #inferhub_claude_prompt_cache_history').on('input', function () {
         oai_settings.claude_prompt_cache_history = Boolean($(this).prop('checked'));
         setClaudePromptCacheControls();
         saveSettingsDebounced();
     });
 
-    $('#claude_prompt_cache_ttl, #openrouter_claude_prompt_cache_ttl, #surplus_claude_prompt_cache_ttl').on('input', function () {
+    $('#claude_prompt_cache_ttl, #openrouter_claude_prompt_cache_ttl, #surplus_claude_prompt_cache_ttl, #inferhub_claude_prompt_cache_ttl').on('input', function () {
         oai_settings.claude_prompt_cache_ttl = String($(this).val()) === '1h' ? '1h' : '5m';
         setClaudePromptCacheControls();
         saveSettingsDebounced();
@@ -9899,6 +10106,21 @@ export function initOpenAI() {
             templateResult: getElectronHubModelTemplate,
             matcher: textValueMatcher,
         });
+        $('#model_inferhub_select').select2({
+            placeholder: t`Select a model`,
+            searchInputPlaceholder: t`Search models...`,
+            searchInputCssClass: 'text_pole',
+            width: '100%',
+            matcher: textValueMatcher,
+        });
+        $('#inferhub_providers').select2({
+            placeholder: t`All providers (default)`,
+            searchInputPlaceholder: t`Search providers...`,
+            searchInputCssClass: 'text_pole',
+            width: '100%',
+            closeOnSelect: false,
+            matcher: textValueMatcher,
+        });
         $('#model_chutes_select').select2({
             placeholder: t`Select a model`,
             searchInputPlaceholder: t`Search models...`,
@@ -9962,6 +10184,34 @@ export function initOpenAI() {
 
     $('#nanogpt_service_tier').on('change', function () {
         oai_settings.nanogpt_service_tier = String($(this).val() || '');
+        saveSettingsDebounced();
+    });
+
+    $('#inferhub_providers').on('change', function () {
+        const selected = $(this).val();
+        if (!Array.isArray(selected)) {
+            return;
+        }
+
+        const providers = { ...oai_settings.inferhub_providers, [oai_settings.inferhub_model]: selected };
+        if (selected.length === 0) {
+            delete providers[oai_settings.inferhub_model];
+        }
+        oai_settings.inferhub_providers = providers;
+        updateInferhubProvidersWarning();
+        saveSettingsDebounced();
+    });
+
+    $('#inferhub_min_discount_enabled').on('input', function () {
+        oai_settings.inferhub_min_discount_enabled = !!$(this).prop('checked');
+        updateInferhubMinDiscountControls();
+        saveSettingsDebounced();
+    });
+
+    $('#inferhub_min_discount').on('change', function () {
+        oai_settings.inferhub_min_discount = Number($(this).val());
+        oai_settings.inferhub_min_discount = getInferhubMinDiscount(oai_settings);
+        $(this).val(oai_settings.inferhub_min_discount);
         saveSettingsDebounced();
     });
 
@@ -10072,6 +10322,7 @@ export function initOpenAI() {
     $('#model_electronhub_select').on('change', onModelChange);
     $('#model_featherless_chat_select').on('change', onModelChange);
     $('#model_surplus_select').on('change', onModelChange);
+    $('#model_inferhub_select').on('change', onModelChange);
     $('#model_nanogpt_select').on('change', onModelChange);
     $('#model_deepseek_select').on('change', onModelChange);
     $('#model_aimlapi_select').on('change', onModelChange);

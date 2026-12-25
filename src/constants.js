@@ -219,6 +219,7 @@ export const CHAT_COMPLETION_SOURCES = {
     WORKERS_AI: 'workers_ai',
     FEATHERLESS: 'featherless',
     SURPLUS: 'surplus',
+    INFERHUB: 'inferhub',
 };
 
 /**

@@ -78,6 +78,7 @@ export const SECRET_KEYS = {
     VOLCENGINE_ACCESS_KEY: 'volcengine_access_key',
     WORKERS_AI: 'api_key_workers_ai',
     SURPLUS: 'api_key_surplus',
+    INFERHUB: 'api_key_inferhub',
 };
 
 /**
